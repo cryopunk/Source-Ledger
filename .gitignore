@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+.venv/
+evidence.json
+evidence.json.lock
+evidence-report.md
+.source-ledger-*

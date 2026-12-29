@@ -1,0 +1,306 @@
+#!/usr/bin/env python3
+"""Source Ledger — local, manual source provenance and file-integrity checks."""
+import argparse
+from contextlib import contextmanager
+from datetime import datetime, timezone
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+import tempfile
+from urllib.parse import urlsplit
+
+VERSION = "0.1.0"
+SCHEMA = 1
+CAVEAT = ("Hashes check whether a local copy matches the bytes recorded in this ledger. "
+          "They do not establish truth, authorship, publication time, authenticity, or chain of custody.")
+MAX_NOTE = 65536
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def timestamp(value):
+    try:
+        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if dt.tzinfo is None or dt.utcoffset() is None:
+            raise ValueError
+        return dt.astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+    except (ValueError, TypeError, OverflowError):
+        raise ValueError("timestamp must be ISO 8601 with a timezone, e.g. 2026-01-01T12:00:00Z") from None
+
+
+def validate_url(value):
+    if not isinstance(value, str) or len(value) > 8192 or any(
+        ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in value
+    ):
+        raise ValueError("source URL must be a nonempty HTTP(S) URL without spaces or controls")
+    try:
+        parsed = urlsplit(value)
+        _ = parsed.port
+    except ValueError:
+        raise ValueError("invalid source URL") from None
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+        raise ValueError("source URL must have HTTP(S) scheme and a host")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("remove embedded URL credentials before recording")
+    return value
+
+
+def file_details(path):
+    # Open only the selected regular file; no network, traversal, or directory scans.
+    supplied = Path(path).expanduser()
+    try:
+        resolved = supplied.resolve(strict=True)
+    except OSError:
+        raise ValueError("local file does not exist or cannot be resolved") from None
+    fd = os.open(resolved, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        before = os.fstat(stream.fileno())
+        if not stat.S_ISREG(before.st_mode):
+            raise ValueError("local evidence must be a regular file")
+        h = hashlib.sha256()
+        size = 0
+        while chunk := stream.read(1024 * 1024):
+            size += len(chunk)
+            h.update(chunk)
+        after = os.fstat(stream.fileno())
+    # Detect ordinary concurrent changes and replacement while hashing.
+    identity = lambda st: (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+    if identity(before) != identity(after) or identity(after) != identity(os.stat(resolved)) or size != after.st_size:
+        raise ValueError("file changed during hashing; retry with a stable copy")
+    return {"path": str(resolved), "size": size, "sha256": h.hexdigest()}
+
+
+def private_directory(path):
+    d = os.stat(path.parent)
+    if not stat.S_ISDIR(d.st_mode) or d.st_uid != os.getuid() or stat.S_IMODE(d.st_mode) & 0o077:
+        raise ValueError("ledger directory must be user-owned and private (chmod 700)")
+
+
+def private_regular(path):
+    st = os.lstat(path)
+    if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or
+            stat.S_IMODE(st.st_mode) != 0o600 or st.st_nlink != 1):
+        raise ValueError("ledger and lock must be regular, user-owned, single-link files with mode 0600")
+
+
+@contextmanager
+def writer_lock(path):
+    private_directory(path)
+    lock = path.with_name(path.name + ".lock")
+    fd = os.open(lock, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    with os.fdopen(fd, "r+b") as stream:
+        st = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or
+                stat.S_IMODE(st.st_mode) != 0o600 or st.st_nlink != 1):
+            raise ValueError("unsafe lock file")
+        fcntl.flock(stream.fileno(), fcntl.LOCK_EX)
+        yield
+
+
+def read(path):
+    private_directory(path)
+    private_regular(path)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, encoding="utf-8") as stream:
+        st = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or
+                stat.S_IMODE(st.st_mode) != 0o600 or st.st_nlink != 1):
+            raise ValueError("ledger changed during open")
+        data = json.load(stream)
+    validate_ledger(data)
+    return data
+
+
+def validate_ledger(data):
+    if (not isinstance(data, dict) or set(data) != {"schema", "entries"} or
+            type(data["schema"]) is not int or data["schema"] != SCHEMA or not isinstance(data["entries"], list)):
+        raise ValueError("invalid or unsupported ledger schema")
+    for i, row in enumerate(data["entries"], 1):
+        if (not isinstance(row, dict) or set(row) != {"id", "url", "recorded_at", "observed_at", "note", "file"}
+                or type(row["id"]) is not int or row["id"] != i):
+            raise ValueError("invalid ledger entry or ID sequence")
+        validate_url(row["url"])
+        for field in ("recorded_at", "observed_at"):
+            if not isinstance(row[field], str) or timestamp(row[field]) != row[field]:
+                raise ValueError("invalid ledger timestamp")
+        if not isinstance(row["note"], str) or len(row["note"]) > MAX_NOTE:
+            raise ValueError("invalid or oversized ledger note")
+        f = row["file"]
+        if f is not None and (
+            not isinstance(f, dict) or set(f) != {"path", "size", "sha256"} or
+            not isinstance(f["path"], str) or not os.path.isabs(f["path"]) or "\x00" in f["path"] or
+            type(f["size"]) is not int or f["size"] < 0 or
+            not isinstance(f["sha256"], str) or not re.fullmatch(r"[0-9a-f]{64}", f["sha256"])
+        ):
+            raise ValueError("invalid ledger file metadata")
+
+
+def write(path, data, create=False):
+    # Same-directory temporary, fsync and atomic no-clobber creation or replacement.
+    validate_ledger(data)
+    private_directory(path)
+    fd, temp = tempfile.mkstemp(prefix=".source-ledger-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            os.fchmod(stream.fileno(), 0o600)
+            json.dump(data, stream, indent=2, ensure_ascii=True)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        if create:
+            os.link(temp, path)
+        else:
+            private_regular(path)
+            os.replace(temp, path)
+        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        if os.path.exists(temp):
+            os.unlink(temp)
+
+
+def safe_note(args):
+    note = sys.stdin.read(MAX_NOTE + 1) if args.note_stdin else args.note
+    if len(note) > MAX_NOTE:
+        raise ValueError(f"note exceeds {MAX_NOTE} characters")
+    return note
+
+
+def forbid_self(ledger, selected):
+    candidate = Path(selected).expanduser().resolve()
+    for protected in (ledger, ledger.with_name(ledger.name + ".lock")):
+        if candidate == protected.resolve() or (candidate.exists() and protected.exists()
+                                                and os.path.samefile(candidate, protected)):
+            raise ValueError("do not record or verify the mutable ledger or its lock as evidence")
+
+
+def select(data, ident):
+    if ident is None:
+        return data["entries"]
+    if ident < 1 or ident > len(data["entries"]):
+        raise ValueError("unknown entry ID")
+    return [data["entries"][ident - 1]]
+
+
+def export_data(rows, include_paths=False):
+    # Private evidence paths are omitted by default; URLs and notes remain user data.
+    result = []
+    for row in rows:
+        copy = dict(row)
+        if row["file"]:
+            copy["file"] = dict(row["file"])
+            if not include_paths:
+                del copy["file"]["path"]
+        result.append(copy)
+    return {"schema": SCHEMA, "caveat": CAVEAT, "entries": result}
+
+
+def markdown(document):
+    # Present escaped JSON in fenced text, not active links or injected Markdown.
+    lines = ["# Source Ledger report", "", document["caveat"], "",
+             "Private report: review URLs, notes and optional paths before sharing.", ""]
+    for row in document["entries"]:
+        fields = {k: v for k, v in row.items() if k != "id"}
+        raw = json.dumps(fields, ensure_ascii=True, indent=2)
+        fence = "`" * max(3, 1 + max((len(x) for x in re.findall(r"`+", raw)), default=0))
+        lines.extend([f"## Entry {row['id']}", "", fence + "json", raw, fence, ""])
+    return "\n".join(lines)
+
+
+def verify_rows(ledger, rows, alternate=None):
+    checks, failures, checked = [], 0, 0
+    for row in rows:
+        expected = row["file"]
+        if expected is None:
+            checks.append({"id": row["id"], "status": "no_file_hash"})
+            continue
+        checked += 1
+        path = alternate or expected["path"]
+        try:
+            forbid_self(ledger, path)
+            actual = file_details(path)
+        except (OSError, ValueError):
+            checks.append({"id": row["id"], "status": "missing_or_unreadable"})
+            failures += 1
+            continue
+        matched = actual["sha256"] == expected["sha256"] and actual["size"] == expected["size"]
+        checks.append({"id": row["id"], "status": "match" if matched else "mismatch",
+                       "expected_sha256": expected["sha256"], "actual_sha256": actual["sha256"],
+                       "expected_size": expected["size"], "actual_size": actual["size"]})
+        failures += int(not matched)
+    return {"caveat": CAVEAT, "checks": checks, "files_checked": checked, "failures": failures}, (
+        0 if checked and not failures else 1
+    )
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--version", action="version", version=VERSION)
+    ap.add_argument("--ledger", required=True, type=Path, help="private JSON ledger path")
+    sub = ap.add_subparsers(dest="action", required=True)
+    sub.add_parser("init", help="create an empty private ledger, without overwriting")
+    record = sub.add_parser("record", help="record a source URL and optional local file")
+    record.add_argument("--url", required=True)
+    record.add_argument("--observed-at", help="user-asserted ISO 8601 timestamp with timezone; default now")
+    note = record.add_mutually_exclusive_group()
+    note.add_argument("--note", default="")
+    note.add_argument("--note-stdin", action="store_true", help="read note from standard input")
+    record.add_argument("--file", type=Path, help="hash local evidence without modifying it")
+    verify = sub.add_parser("verify", help="compare recorded SHA-256 values with current local copies")
+    verify.add_argument("--id", type=int)
+    verify.add_argument("--file", type=Path, help="alternate copy; requires --id")
+    exp = sub.add_parser("export", help="emit local JSON or Markdown report to stdout")
+    exp.add_argument("--format", choices=("json", "markdown"), default="json")
+    exp.add_argument("--id", type=int)
+    exp.add_argument("--include-paths", action="store_true", help="explicitly include private local paths")
+    args = ap.parse_args()
+    path = args.ledger.expanduser().absolute()
+    try:
+        if args.action == "init":
+            with writer_lock(path):
+                write(path, {"schema": SCHEMA, "entries": []}, create=True)
+            print("Created private empty ledger.")
+        elif args.action == "record":
+            url = validate_url(args.url)
+            recorded = now()
+            observed = timestamp(args.observed_at) if args.observed_at else recorded
+            note = safe_note(args)
+            f = None
+            if args.file:
+                forbid_self(path, args.file)
+                f = file_details(args.file)
+            with writer_lock(path):
+                data = read(path)
+                ident = len(data["entries"]) + 1
+                data["entries"].append({"id": ident, "url": url, "recorded_at": recorded,
+                                        "observed_at": observed, "note": note, "file": f})
+                write(path, data)
+            print(f"Recorded entry {ident}." + (" SHA-256: " + f["sha256"] if f else " No local file hash."))
+        elif args.action == "verify":
+            if args.file is not None and args.id is None:
+                raise ValueError("--file requires --id")
+            rows = select(read(path), args.id)
+            report, code = verify_rows(path, rows, args.file)
+            print(json.dumps(report, indent=2))
+            return code
+        elif args.action == "export":
+            doc = export_data(select(read(path), args.id), args.include_paths)
+            print(json.dumps(doc, indent=2, ensure_ascii=True) if args.format == "json" else markdown(doc))
+        return 0
+    except (OSError, ValueError, TypeError, UnicodeError) as exc:
+        print(f"Source Ledger error: {str(exc)!r}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
