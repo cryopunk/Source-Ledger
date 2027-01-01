@@ -72,4 +72,4 @@ python3 -m unittest discover -s tests -v
 
 The tests exercise the actual CLI using synthetic observations under reserved example domains and temporary local files. They cover integrity checks, timestamps, report safety, permissions, refusal of malformed records and concurrent appends. CI uses supported Python 3.11 and 3.12 on Ubuntu 24.04.
 
-MIT licensed; see [LICENSE](LICENSE). This project was created with AI assistance; tests and limitations are disclosed rather than claims of human authorship.
+MIT licensed; see [LICENSE](LICENSE).
